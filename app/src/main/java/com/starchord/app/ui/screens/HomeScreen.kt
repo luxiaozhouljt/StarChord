@@ -267,12 +267,40 @@ private fun SearchLibrary(
             )
         }
     }
+    val hasQuery = uiState.searchQuery.isNotBlank()
+    if (!hasQuery) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 32.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Search,
+                    contentDescription = null,
+                    tint = VinylColors.DimText.copy(alpha = 0.65f),
+                    modifier = Modifier.size(34.dp)
+                )
+                Text(
+                    text = if (uiState.allTracks.isEmpty()) "曲库里还没有音乐" else "输入歌曲、歌手、专辑，或点上方标签筛选",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = VinylColors.SecondaryInk,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+        return
+    }
     val results = uiState.searchResults
     if (uiState.isSearching) LinearProgressIndicator(Modifier.fillMaxWidth())
     if (results.isEmpty() && !uiState.isSearching) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Text(
-                text = if (uiState.allTracks.isEmpty()) "暂无曲目" else "未找到匹配曲目",
+                text = "未找到匹配曲目",
                 color = VinylColors.SecondaryInk
             )
         }

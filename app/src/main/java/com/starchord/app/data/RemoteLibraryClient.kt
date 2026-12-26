@@ -18,13 +18,23 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import java.io.EOFException
+import java.io.IOException
+import java.net.ConnectException
+import java.net.ProtocolException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
+import javax.net.ssl.SSLException
 
 data class ServerConnectionTestResult(
     val ok: Boolean,
@@ -91,12 +101,17 @@ object RemoteLibraryClient {
             when (server.type) {
                 RemoteServerType.NAVIDROME_SUBSONIC -> {
                     val url = SubsonicProtocol.buildEndpointUrl(server, "ping.view")
-                    val req = Request.Builder().url(url).get().build()
-                    AudioCacheHolder.sharedOkHttpClient.newCall(req).execute().use { resp ->
+                    executeWithStaleConnRetry(
+                        buildRequest = { forceNew ->
+                            Request.Builder().url(url).get().apply {
+                                if (forceNew) header("Connection", "close")
+                            }.build()
+                        }
+                    ) { resp ->
                         val latency = (System.currentTimeMillis() - start).coerceAtLeast(1L)
-                        val body = resp.body?.string().orEmpty()
+                        val body = resp.body.string()
                         if (!resp.isSuccessful) {
-                            return@withContext ServerConnectionTestResult(
+                            return@executeWithStaleConnRetry ServerConnectionTestResult(
                                 ok = false,
                                 latencyMs = latency,
                                 summary = "HTTP ${resp.code}",
@@ -128,16 +143,22 @@ object RemoteLibraryClient {
 
                 RemoteServerType.WEBDAV -> {
                     val dirUrl = WebDavProtocol.buildDirectoryUrl(server)
-                    val reqBuilder = Request.Builder()
-                        .url(dirUrl)
-                        .method("PROPFIND", propfindBodyXml.toRequestBody(propfindMediaType))
-                        .header("Depth", "1")
-                    WebDavProtocol.buildBasicAuthHeader(server.username, server.password)?.let {
-                        reqBuilder.header("Authorization", it)
-                    }
-                    AudioCacheHolder.sharedOkHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    val authHeader = WebDavProtocol.buildBasicAuthHeader(server.username, server.password)
+                    executeWithStaleConnRetry(
+                        buildRequest = { forceNew ->
+                            Request.Builder()
+                                .url(dirUrl)
+                                .method("PROPFIND", propfindBodyXml.toRequestBody(propfindMediaType))
+                                .header("Depth", "1")
+                                .apply {
+                                    authHeader?.let { header("Authorization", it) }
+                                    if (forceNew) header("Connection", "close")
+                                }
+                                .build()
+                        }
+                    ) { resp ->
                         val latency = (System.currentTimeMillis() - start).coerceAtLeast(1L)
-                        val body = resp.body?.string().orEmpty()
+                        val body = resp.body.string()
                         when (resp.code) {
                             200, 207 -> {
                                 val listing = WebDavProtocol.parsePropfindXml(body, dirUrl, server)
@@ -204,7 +225,7 @@ object RemoteLibraryClient {
                     "artistCount" to "0"
                 )
             )
-            val searchJson = executeGetString(searchUrl) ?: break
+            val searchJson = executeGetStringOrThrow(searchUrl)
             val batch = SubsonicProtocol.parseSearchSongs(searchJson, server, isOnWifi)
             if (batch.isEmpty()) break
             searchCollected.addAll(batch)
@@ -229,7 +250,7 @@ object RemoteLibraryClient {
                     "offset" to albumOffset.toString()
                 )
             )
-            val albumsJson = executeGetString(listUrl) ?: break
+            val albumsJson = executeGetStringOrThrow(listUrl)
             val batch = SubsonicProtocol.parseAlbumList(albumsJson)
             if (batch.isEmpty()) break
             allAlbums.addAll(batch)
@@ -274,15 +295,21 @@ object RemoteLibraryClient {
             if (!visited.add(dirUrl)) continue
             scannedDirs++
 
-            val reqBuilder = Request.Builder()
-                .url(dirUrl)
-                .method("PROPFIND", propfindBodyXml.toRequestBody(propfindMediaType))
-                .header("Depth", "1")
-            authHeader?.let { reqBuilder.header("Authorization", it) }
-
             val xml = runCatching {
-                AudioCacheHolder.sharedOkHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                    if (resp.code == 200 || resp.code == 207) resp.body?.string() else null
+                executeWithStaleConnRetry(
+                    buildRequest = { forceNew ->
+                        Request.Builder()
+                            .url(dirUrl)
+                            .method("PROPFIND", propfindBodyXml.toRequestBody(propfindMediaType))
+                            .header("Depth", "1")
+                            .apply {
+                                authHeader?.let { header("Authorization", it) }
+                                if (forceNew) header("Connection", "close")
+                            }
+                            .build()
+                    }
+                ) { resp ->
+                    if (resp.code == 200 || resp.code == 207) resp.body.string() else null
                 }
             }.getOrNull() ?: continue
 
@@ -385,10 +412,52 @@ object RemoteLibraryClient {
         runCatching { executeGetString(url) }
     }
 
-    private fun executeGetString(url: String): String? = runCatching {
-        val req = Request.Builder().url(url).get().build()
-        AudioCacheHolder.sharedOkHttpClient.newCall(req).execute().use { resp ->
-            if (resp.isSuccessful) resp.body?.string() else null
+    private fun isRetryableStaleConnectionError(t: Throwable): Boolean {
+        var cur: Throwable? = t
+        while (cur != null) {
+            if (cur is SocketTimeoutException || cur is UnknownHostException || cur is ConnectException) {
+                return false
+            }
+            if (cur is EOFException || cur is SocketException || cur is ProtocolException || cur is SSLException) {
+                return true
+            }
+            cur = cur.cause
         }
+        return false
+    }
+
+    /**
+     * Retries once with a fresh TCP socket (`Connection: close`) when a pooled keep-alive connection
+     * was silently dropped by mobile NAT or an intermediate frp tunnel, while failing fast on true
+     * offline/DNS/timeout errors.
+     */
+    private suspend fun <T> executeWithStaleConnRetry(
+        buildRequest: (forceNewConnection: Boolean) -> Request,
+        handle: (Response) -> T
+    ): T {
+        return try {
+            AudioCacheHolder.sharedOkHttpClient.newCall(buildRequest(false)).execute().use(handle)
+        } catch (t: Throwable) {
+            if (!isRetryableStaleConnectionError(t)) throw t
+            delay(150L)
+            AudioCacheHolder.sharedOkHttpClient.newCall(buildRequest(true)).execute().use(handle)
+        }
+    }
+
+    private suspend fun executeGetStringOrThrow(url: String): String {
+        return executeWithStaleConnRetry(
+            buildRequest = { forceNew ->
+                Request.Builder().url(url).get().apply {
+                    if (forceNew) header("Connection", "close")
+                }.build()
+            }
+        ) { resp ->
+            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+            resp.body.string()
+        }
+    }
+
+    private suspend fun executeGetString(url: String): String? = runCatching {
+        executeGetStringOrThrow(url)
     }.getOrNull()
 }

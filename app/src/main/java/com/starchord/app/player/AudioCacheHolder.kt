@@ -30,6 +30,7 @@ import com.starchord.app.core.remote.SubsonicProtocol
 import com.starchord.app.data.RemoteAuthRegistry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.TreeSet
@@ -85,6 +86,7 @@ object AudioCacheHolder {
 
     val sharedOkHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .connectionPool(ConnectionPool(5, 45, TimeUnit.SECONDS))
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .followRedirects(true)
