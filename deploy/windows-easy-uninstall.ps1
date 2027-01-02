@@ -5,7 +5,6 @@
     自动停止进程、删除开机自启任务与防火墙规则，绝不会删除用户的音乐文件夹。
 #>
 $ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 function Write-Title([string]$Text) {
     Write-Host ''

@@ -9,7 +9,6 @@
 #>
 param([string]$InstallDir = '')
 $ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $NavidromeVersion = '0.66.0'
@@ -27,6 +26,10 @@ $FfprobeExeHash   = 'df0199f606faa88e9ad192732a7c3987acfb647663534c297772e177306
 
 function Write-Utf8NoBom([string]$Path, [string]$Content) {
     [System.IO.File]::WriteAllText($Path, $Content, [System.Text.UTF8Encoding]::new($false))
+}
+
+function Write-Utf8Bom([string]$Path, [string]$Content) {
+    [System.IO.File]::WriteAllText($Path, $Content, [System.Text.UTF8Encoding]::new($true))
 }
 
 function Write-Title([string]$Text) {
@@ -50,14 +53,76 @@ function Test-FileSha([string]$Path, [string]$Expected) {
     ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -eq $Expected)
 }
 
-function Download-And-Verify([string]$Url, [string]$OutFile, [string]$ExpectedHash, [string]$Label) {
-    Write-Host "  正在下载 $Label ..." -ForegroundColor Yellow
-    Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing
-    $actual = (Get-FileHash -LiteralPath $OutFile -Algorithm SHA256).Hash
-    if ($actual -ne $ExpectedHash) {
-        throw "$Label 校验失败！下载文件可能损坏，请检查网络或更换加速镜像。"
+function Get-SystemHttpProxy {
+    try {
+        if ($env:HTTPS_PROXY) { return $env:HTTPS_PROXY.Trim() }
+        if ($env:ALL_PROXY)   { return $env:ALL_PROXY.Trim() }
+        $reg = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+        if ($reg -and $reg.ProxyEnable -eq 1 -and $reg.ProxyServer) {
+            $raw = [string]$reg.ProxyServer
+            if ($raw -match 'https=([^;]+)') { $raw = $Matches[1] }
+            elseif ($raw -match 'http=([^;]+)') { $raw = $Matches[1] }
+            elseif ($raw -match 'socks=([^;]+)') { return 'socks5h://' + $Matches[1] }
+            $raw = $raw.Trim()
+            if ($raw -and $raw -notmatch '^[a-zA-Z]+://') { $raw = 'http://' + $raw }
+            return $raw
+        }
+    } catch {}
+    return ''
+}
+
+function Download-And-Verify([string]$RelUrl, [string]$OutFile, [string]$ExpectedHash, [string]$Label, [string[]]$MirrorList, [switch]$UseSystemProxy) {
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    $proxy = if ($UseSystemProxy) { Get-SystemHttpProxy } else { '' }
+    $targets = @()
+    foreach ($m in $MirrorList) {
+        if ($m -eq '__DIRECT__') {
+            $targets += [pscustomobject]@{ Name = if ($proxy) { "VPN/代理 ($proxy)" } else { 'GitHub 直连' }; Url = $RelUrl; UseProxy = $true }
+        } else {
+            $prefix = $m.TrimEnd('/') + '/'
+            $targets += [pscustomobject]@{ Name = "加速源 $prefix"; Url = $prefix + $RelUrl; UseProxy = $false }
+        }
     }
-    Write-Host "  $Label 下载并校验通过。" -ForegroundColor Green
+
+    foreach ($t in $targets) {
+        Write-Host "  正在下载 $Label [$($t.Name)] ..." -ForegroundColor Yellow
+        if (Test-Path -LiteralPath $OutFile) { Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue }
+        $ok = $false
+        if ($curl) {
+            # 若连接超过 12 秒，或连续 10 秒速度低于 50 KB/s，则自动切换下一个源
+            $curlArgs = @('-fL', '--progress-bar', '--connect-timeout', '12', '--speed-limit', '51200', '--speed-time', '10', '-o', $OutFile)
+            if ($t.UseProxy -and $proxy) {
+                $curlArgs += @('--proxy', $proxy)
+            } elseif (-not $t.UseProxy) {
+                $curlArgs += @('--noproxy', '*')
+            }
+            $curlArgs += $t.Url
+            & $curl.Source @curlArgs
+            $ok = ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $OutFile))
+        } else {
+            $oldProgress = $ProgressPreference
+            $ProgressPreference = 'SilentlyContinue'
+            try {
+                Invoke-WebRequest -Uri $t.Url -OutFile $OutFile -UseBasicParsing -TimeoutSec 90
+                $ok = (Test-Path -LiteralPath $OutFile)
+            } catch {
+                $ok = $false
+            } finally {
+                $ProgressPreference = $oldProgress
+            }
+        }
+        if ($ok) {
+            $actual = (Get-FileHash -LiteralPath $OutFile -Algorithm SHA256).Hash
+            if ($actual -eq $ExpectedHash) {
+                Write-Host "  $Label 下载并校验通过！" -ForegroundColor Green
+                return
+            }
+            Write-Host "  [跳过] 该源校验不匹配，自动尝试下一个源..." -ForegroundColor DarkYellow
+        } else {
+            Write-Host "  [跳过] 该源连接失败或速度过慢，自动切换下一个源..." -ForegroundColor DarkYellow
+        }
+    }
+    throw "$Label 所有下载源均失败。请检查网络，或手动切换 VPN 为全局模式后重试。"
 }
 
 function Get-LanIpv4List {
@@ -198,13 +263,24 @@ try {
         } while ($frpToken -notmatch '^[a-zA-Z0-9_.:+/=-]+$')
     }
 
-    # 5. 下载加速镜像（可选）
+    # 5. 下载通道选择（内置高速镜像，慢速自动切源）
     Write-Host ''
-    Write-Host '如果电脑访问 GitHub 较慢，可输入加速前缀（如 https://gh-proxy.com/），否则直接回车。' -ForegroundColor Gray
-    $mirror = (Read-Host 'GitHub 下载加速前缀（默认留空直连）').Trim()
-    if ($mirror) {
-        if ($mirror -notmatch '^https://') { throw '加速前缀必须以 https:// 开头。' }
-        if (-not $mirror.EndsWith('/')) { $mirror += '/' }
+    Write-Host '请选择下载方式：' -ForegroundColor White
+    Write-Host '  [1] 自动高速镜像（推荐！内置国内加速源，慢于 50KB/s 自动换源，且严格 SHA-256 校验）'
+    Write-Host '  [2] 走当前 VPN / GitHub 直连（建议 VPN 开全局模式）'
+    Write-Host '  [3] 手动输入自定义加速前缀'
+    $dlMode = (Read-Host '请输入数字 1~3（默认 1）').Trim()
+    if ($dlMode -eq '') { $dlMode = '1' }
+    $mirrorList = @()
+    $useSysProxy = $true
+    if ($dlMode -eq '2') {
+        $mirrorList = @('__DIRECT__')
+    } elseif ($dlMode -eq '3') {
+        $custom = (Read-Host '请输入加速前缀（必须以 https:// 开头）').Trim()
+        if ($custom -notmatch '^https://') { throw '加速前缀必须以 https:// 开头。' }
+        $mirrorList = @($custom, '__DIRECT__')
+    } else {
+        $mirrorList = @('https://ghfast.top/', 'https://gh-proxy.com/', 'https://ghproxy.net/', '__DIRECT__')
     }
 
     # 6. 开机自启
@@ -228,31 +304,43 @@ try {
     $frpToml     = Join-Path $installDir 'frpc.toml'
 
     try {
-        # Navidrome
+        # Navidrome（优先复用已安装或本机工作区缓存）
+        $cachedNd = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'toolchain\navidrome-0.66.0\navidrome.exe'
         if (Test-FileSha $ndPath $NavidromeExeHash) {
             Write-Host '  Navidrome 已存在且校验一致，跳过下载。' -ForegroundColor Green
+        } elseif (Test-FileSha $cachedNd $NavidromeExeHash) {
+            Copy-Item -LiteralPath $cachedNd -Destination $ndPath -Force
+            Write-Host '  检测到本机已有 Navidrome，直接秒速复制，跳过下载！' -ForegroundColor Green
         } else {
             $ndZip = Join-Path $tmpDir "navidrome_${NavidromeVersion}_windows_amd64.zip"
-            $ndUrl = "${mirror}https://github.com/navidrome/navidrome/releases/download/v${NavidromeVersion}/navidrome_${NavidromeVersion}_windows_amd64.zip"
-            Download-And-Verify $ndUrl $ndZip $NavidromeZipHash "Navidrome v$NavidromeVersion"
+            $ndUrl = "https://github.com/navidrome/navidrome/releases/download/v${NavidromeVersion}/navidrome_${NavidromeVersion}_windows_amd64.zip"
+            Download-And-Verify $ndUrl $ndZip $NavidromeZipHash "Navidrome v$NavidromeVersion" $mirrorList -UseSystemProxy:$useSysProxy
             Expand-Archive -LiteralPath $ndZip -DestinationPath (Join-Path $tmpDir 'nd') -Force
             Copy-Item -LiteralPath (Join-Path $tmpDir 'nd\navidrome.exe') -Destination $ndPath -Force
         }
 
-        # FFmpeg：优先自动检测并复用电脑上已安装的 FFmpeg
+        # FFmpeg：优先自动检测并复用电脑上已安装的 FFmpeg，未安装时允许跳过 90MB 下载
         $resolvedFfmpegExe = Find-ExistingFfmpeg $ffPath
         if ($resolvedFfmpegExe) {
             Write-Host "  检测到电脑已安装 FFmpeg：$resolvedFfmpegExe，直接复用，无需重复下载。" -ForegroundColor Green
         } else {
-            $ffZip = Join-Path $tmpDir "ffmpeg-${FfmpegVersion}-essentials_build.zip"
-            $ffUrl = "${mirror}https://github.com/GyanD/codexffmpeg/releases/download/${FfmpegVersion}/ffmpeg-${FfmpegVersion}-essentials_build.zip"
-            Download-And-Verify $ffUrl $ffZip $FfmpegZipHash "FFmpeg v$FfmpegVersion"
-            Expand-Archive -LiteralPath $ffZip -DestinationPath (Join-Path $tmpDir 'ff') -Force
-            $ffSrc = Join-Path $tmpDir "ff\ffmpeg-${FfmpegVersion}-essentials_build\bin"
-            New-Item -ItemType Directory -Force -Path $ffmpegBinDir | Out-Null
-            Copy-Item -LiteralPath (Join-Path $ffSrc 'ffmpeg.exe')  -Destination $ffPath -Force
-            Copy-Item -LiteralPath (Join-Path $ffSrc 'ffprobe.exe') -Destination $probePath -Force
-            $resolvedFfmpegExe = $ffPath
+            Write-Host ''
+            Write-Host '  未检测到电脑已安装 FFmpeg（约 90MB，仅用于手机流量省流转码；只听原音可跳过）。' -ForegroundColor Gray
+            $dlFf = (Read-Host '  是否现在下载 FFmpeg？(Y/n，默认 Y；输入 N 跳过可瞬间完成)').Trim()
+            if ($dlFf -eq '' -or $dlFf -match '^[Yy]') {
+                $ffZip = Join-Path $tmpDir "ffmpeg-${FfmpegVersion}-essentials_build.zip"
+                $ffUrl = "https://github.com/GyanD/codexffmpeg/releases/download/${FfmpegVersion}/ffmpeg-${FfmpegVersion}-essentials_build.zip"
+                Download-And-Verify $ffUrl $ffZip $FfmpegZipHash "FFmpeg v$FfmpegVersion" $mirrorList -UseSystemProxy:$useSysProxy
+                Expand-Archive -LiteralPath $ffZip -DestinationPath (Join-Path $tmpDir 'ff') -Force
+                $ffSrc = Join-Path $tmpDir "ff\ffmpeg-${FfmpegVersion}-essentials_build\bin"
+                New-Item -ItemType Directory -Force -Path $ffmpegBinDir | Out-Null
+                Copy-Item -LiteralPath (Join-Path $ffSrc 'ffmpeg.exe')  -Destination $ffPath -Force
+                Copy-Item -LiteralPath (Join-Path $ffSrc 'ffprobe.exe') -Destination $probePath -Force
+                $resolvedFfmpegExe = $ffPath
+            } else {
+                Write-Host '  已跳过 FFmpeg 下载（后续随时可重新运行脚本补装）。' -ForegroundColor Gray
+                $resolvedFfmpegExe = ''
+            }
         }
 
         # frpc（仅模式 2）
@@ -261,8 +349,8 @@ try {
                 Write-Host '  frpc 已存在且校验一致，跳过下载。' -ForegroundColor Green
             } else {
                 $frpZip = Join-Path $tmpDir "frp_${FrpVersion}_windows_amd64.zip"
-                $frpUrl = "${mirror}https://github.com/fatedier/frp/releases/download/v${FrpVersion}/frp_${FrpVersion}_windows_amd64.zip"
-                Download-And-Verify $frpUrl $frpZip $FrpZipHash "frpc v$FrpVersion"
+                $frpUrl = "https://github.com/fatedier/frp/releases/download/v${FrpVersion}/frp_${FrpVersion}_windows_amd64.zip"
+                Download-And-Verify $frpUrl $frpZip $FrpZipHash "frpc v$FrpVersion" $mirrorList -UseSystemProxy:$useSysProxy
                 Expand-Archive -LiteralPath $frpZip -DestinationPath (Join-Path $tmpDir 'frp') -Force
                 Copy-Item -LiteralPath (Join-Path $tmpDir "frp\frp_${FrpVersion}_windows_amd64\frpc.exe") -Destination $frpPath -Force
             }
@@ -276,7 +364,7 @@ try {
     # 写入 navidrome.toml
     $musicToml  = $musicDir -replace '\\', '/'
     $dataToml   = $dataDir -replace '\\', '/'
-    $ffmpegToml = $resolvedFfmpegExe -replace '\\', '/'
+    $ffmpegLine = if ($resolvedFfmpegExe) { "FFmpegPath = `"$($resolvedFfmpegExe -replace '\\', '/')`"" } else { '' }
     $ndConfig = @"
 MusicFolder = "$musicToml"
 DataFolder = "$dataToml"
@@ -286,7 +374,7 @@ Scanner.Schedule = "@every 10m"
 LogLevel = "info"
 EnableSharing = false
 EnableTranscodingConfig = true
-FFmpegPath = "$ffmpegToml"
+$ffmpegLine
 TranscodingCacheSize = "100MB"
 "@
     if (Test-Path -LiteralPath $ndToml) {
@@ -353,6 +441,7 @@ if ($Stop) {
     foreach ($name in @('frpc', 'navidrome')) {
         Get-LocalService $name | Stop-Process -Force -ErrorAction SilentlyContinue
     }
+    Write-Host 'StarChord services stopped.'
     return
 }
 
@@ -378,7 +467,7 @@ for ($i = 0; $i -lt 30; $i++) {
 }
 if ($nd.HasExited -or -not $ready) {
     Get-LocalService 'frpc' | Stop-Process -Force -ErrorAction SilentlyContinue
-    throw "Navidrome 启动失败，请查看 $dir\logs\navidrome.err.log"
+    throw "Navidrome failed to start. Check $dir\logs\navidrome.err.log"
 }
 
 $frpToml = Join-Path $dir 'frpc.toml'
@@ -391,28 +480,26 @@ if ((Test-Path -LiteralPath $frpToml) -and (Test-Path -LiteralPath $frpExe)) {
     }
     if (-not (Get-LocalService 'frpc')) {
         & $frpExe verify -c $frpToml *> $null
-        if ($LASTEXITCODE -ne 0) { throw 'frpc.toml 格式有误，未启动转发。' }
+        if ($LASTEXITCODE -ne 0) { throw 'Invalid frpc.toml. Tunnel not started.' }
         $frp = Start-LocalService 'frpc' @('-c', 'frpc.toml')
-        if ($frp.WaitForExit(1000)) { throw "frpc 启动后退出，请查看 $dir\logs\frpc.log" }
+        if ($frp.WaitForExit(1000)) { throw "frpc exited unexpectedly. Check $dir\logs\frpc.log" }
     }
 }
 Write-Host "STARTED_OK"
 '@
     $startPath = Join-Path $installDir 'start-hidden.ps1'
-    Write-Utf8NoBom $startPath $startPs1.Replace('__PORT__', "$localPort")
+    Write-Utf8Bom $startPath $startPs1.Replace('__PORT__', "$localPort")
 
     Write-Utf8NoBom (Join-Path $installDir '启动音乐库.bat') @"
 @echo off
-chcp 65001 >nul
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0start-hidden.ps1"
 echo.
 pause
 "@
     Write-Utf8NoBom (Join-Path $installDir '停止音乐库.bat') @"
 @echo off
-chcp 65001 >nul
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0start-hidden.ps1" -Stop
-echo 已停止音乐库服务。
+echo.
 pause
 "@
     Write-Utf8NoBom (Join-Path $installDir '打开曲库网页.bat') @"
