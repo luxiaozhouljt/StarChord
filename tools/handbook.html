@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>星弦 · 使用与运维指南</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f4fa;--paper:white;--ink:#242234;--line:#e4e2ec;--tint:#eee9ff;--accent:#5b37b7;--soft:#655f75;--code:#f6f5fa}
+@media(prefers-color-scheme:dark){:root{--bg:#121217;--paper:#1c1b23;--ink:#f4f1fb;--line:#383643;--tint:#362c51;--accent:#cdb6ff;--soft:#bcb7cf;--code:#262531}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.8 system-ui,"Microsoft YaHei",sans-serif;overflow-wrap:anywhere}
+main{max-width:1190px;margin:auto;display:grid;grid-template-columns:235px minmax(0,1fr);gap:28px;padding:36px 24px}
+nav{align-self:start;position:sticky;top:30px;max-height:calc(100vh - 50px);overflow-y:auto}
+.brand{display:flex;align-items:center;gap:11px;font-size:23px;letter-spacing:1px;margin:0 8px 22px;font-weight:750}
+.brand span{display:grid;place-items:center;width:43px;height:43px;border-radius:15px;background:#6445ac;color:white}
+nav a{display:block;padding:6px 14px;color:var(--soft);font-size:15px;border-radius:10px;text-decoration:none;font-weight:500}
+nav a:hover,nav a[aria-current]{color:var(--accent);background:var(--tint);font-weight:650}
+nav a:nth-of-type(6){margin-top:17px}
+.jump{display:flex;gap:8px 16px;flex-wrap:wrap;font-size:14px;margin:0 0 22px}
+.jump a{display:inline-block}
+.commands{background:#26243a;color:#e9e4fd;border-radius:13px;margin:1em 0;overflow:hidden}
+.commands header{display:flex;align-items:center;flex-wrap:wrap;gap:7px;font-size:13px;padding:8px 14px}
+.commands pre{margin:0;border-radius:0}
+.commands button{border:1px solid #71678b;font:inherit;background:none;color:inherit;cursor:pointer;border-radius:6px;padding:2px 8px}
+.commands button:hover,.commands button:focus-visible{background:#594b80;color:white}
+article:target h1{color:var(--accent)}
+section{min-width:0}
+article{background:var(--paper);border:1px solid var(--line);border-radius:20px;padding:38px clamp(20px,4vw,54px);margin:0 0 28px}
+h1,h2,h3{line-height:1.35;letter-spacing:-.02em}
+h1{font-size:clamp(26px,3vw,34px);margin:0 0 22px}
+h2{font-size:22px;margin:38px 0 16px;border-top:1px solid var(--line);padding-top:25px}
+h3{font-size:18px;margin-top:26px}
+a{color:var(--accent);text-underline-offset:4px}
+[id]{scroll-margin-top:24px}
+ol,ul{padding-left:1.5em}
+li{margin:.55em 0}
+.table{overflow:auto;margin:20px 0;border:1px solid var(--line);border-radius:13px}
+table{width:100%;border-collapse:collapse;font-size:15px}
+td,th{min-width:7em;text-align:left;padding:11px 15px;vertical-align:top}
+tr+tr,tbody{border-top:1px solid var(--line)}
+th{background:var(--tint)}
+code{font: .9em/1.65 Consolas,monospace;background:var(--code);border-radius:5px;padding:2px 4px}
+pre{background:#1e1c2b;color:#eeeafa;overflow:auto;border-radius:13px;padding:18px}
+pre code{color:inherit;background:none;padding:0}
+blockquote{margin:1em 0;padding:1px 20px;background:var(--tint);border-left:3px solid var(--accent)}
+@media(max-width:760px){main{display:block;padding:14px 10px}nav{position:static;max-height:none;display:grid;grid-template-columns:1fr 1fr;margin-bottom:16px}.brand{grid-column:1/-1;margin-bottom:8px}nav a:nth-of-type(n){margin:0;padding:6px 10px}article{padding:24px 16px}td,th{min-width:6em;padding:8px}body{font-size:15px}}
+@media screen and (max-width:600px){
+.table{border:0;overflow:visible}table,tbody,tr,td{display:block;min-width:0}
+thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+tbody{border:0}tr{border:1px solid var(--line);border-radius:12px;margin-bottom:12px;padding:10px 14px}
+td{padding:5px 0}td:first-child{font-weight:700;font-size:16px}
+td:not(:first-child)::before{content:attr(data-label);display:block;font-size:12px;color:var(--soft)}
+}
+@media print{nav,.jump,.commands button{display:none}.commands,.commands pre,.commands pre code{color:black;background:white;overflow:visible}h2,h3{break-after:avoid}tr,.commands{break-inside:avoid}main{display:block;padding:0}article{break-before:page;border:0;padding:0}pre{white-space:pre-wrap}table{font-size:11px}}
+</style>
+</head>
+<body id="top">
+<main>
+<nav aria-label="章节"><div class="brand"><span>✦</span>星弦指南</div><!--NAV--></nav>
+<section><!--PAGES--></section>
+</main>
+<script>
+const pages=Array.from(document.querySelectorAll("article"));
+const menu=document.querySelectorAll("nav a");
+const labels={bat:"Windows CMD · 逐行执行",powershell:"PowerShell",bash:"Bash",ini:"配置文件",toml:"TOML 配置",caddyfile:"Caddyfile"};
+for(const page of pages){
+ const toc=document.createElement("div");
+ toc.className="jump";
+ for(const h of page.querySelectorAll("h2")){
+  const link=document.createElement("a");
+  link.href="#"+h.id;
+  link.textContent=h.textContent;
+  toc.append(link);
+ }
+ page.querySelector("h1").after(toc);
+}
+for(const code of document.querySelectorAll("pre code")){
+ const lang=code.className.replace("language-","");
+ if(!labels[lang])continue;
+ const box=document.createElement("div"),bar=document.createElement("header"),pre=code.parentNode;
+ box.className="commands";bar.textContent=labels[lang];
+ pre.before(box);box.append(bar,pre);
+ if(lang==="bat" && navigator.clipboard?.writeText){
+  const lines=code.textContent.trimEnd().split("\n");
+  lines.forEach((line,i)=>{
+   if(!line.trim())return;
+   const btn=document.createElement("button");
+   const label=lines.length>1?"复制第 "+(i+1)+" 行":"复制此行";
+   btn.textContent=label;
+   btn.onclick=async()=>{
+    try{await navigator.clipboard.writeText(line);btn.textContent="已复制"}
+    catch{btn.textContent="请手动复制"}
+    setTimeout(()=>btn.textContent=label,1800);
+   };
+   bar.append(btn);
+  });
+ }
+}
+function mark(){
+ let i=0;
+ pages.forEach((p,n)=>{if(p.getBoundingClientRect().top<120)i=n});
+ menu.forEach((a,n)=>{if(n===i)a.setAttribute('aria-current','location');else a.removeAttribute('aria-current')});
+}
+addEventListener('scroll',mark,{passive:true});mark();
+</script>
+</body>
+</html>

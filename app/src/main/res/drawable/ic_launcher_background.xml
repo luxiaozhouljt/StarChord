@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:pathData="M0,0 H108 V108 H0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="84"
+                android:startY="8"
+                android:endX="19"
+                android:endY="108"
+                android:startColor="#B78AE2"
+                android:endColor="#8556BC" />
+        </aapt:attr>
+    </path>
+    <path android:pathData="M18,20 H90 V94 H18 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="54"
+                android:centerY="61"
+                android:gradientRadius="34"
+                android:startColor="#487B52BA"
+                android:endColor="#007B52BA" />
+        </aapt:attr>
+    </path>
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:rotation="-25">
+        <path
+            android:pathData="M13,54 a41,22 0,1 0,82 0 a41,22 0,1 0,-82 0 Z"
+            android:strokeColor="#B9F7E9FF"
+            android:strokeWidth="0.85" />
+        <path
+            android:pathData="M18,54 a36,17 0,1 0,72 0 a36,17 0,1 0,-72 0 Z"
+            android:strokeColor="#9CF7E9FF"
+            android:strokeWidth="0.8" />
+        <path
+            android:pathData="M23,54 a31,12 0,1 0,62 0 a31,12 0,1 0,-62 0 Z"
+            android:strokeColor="#80F7E9FF"
+            android:strokeWidth="0.75" />
+    </group>
+    <path
+        android:fillColor="#FFFAFF"
+        android:pathData="M77,31 l1.25,3.75 3.75,1.25 -3.75,1.25 -1.25,3.75 -1.25,-3.75 -3.75,-1.25 3.75,-1.25 Z
+            M27,64 l0.85,2.65 2.65,0.85 -2.65,0.85 -0.85,2.65 -0.85,-2.65 -2.65,-0.85 2.65,-0.85 Z
+            M79,69 l0.85,2.65 2.65,0.85 -2.65,0.85 -0.85,2.65 -0.85,-2.65 -2.65,-0.85 2.65,-0.85 Z" />
+</vector>

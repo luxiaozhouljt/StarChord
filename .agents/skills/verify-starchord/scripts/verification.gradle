@@ -1,0 +1,6 @@
+// Keep the loopback-only APK out of the developer's regular debug output.
+gradle.beforeProject { project ->
+    if (project.path == ':app') {
+        project.layout.buildDirectory.set(new File(project.rootDir, 'build/verify-starchord/app'))
+    }
+}

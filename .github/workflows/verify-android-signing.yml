@@ -1,0 +1,85 @@
+name: Verify Android signing certificate
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  verify-signing:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: android-signing
+    steps:
+      # No checkout, external actions, Gradle, user inputs or downloadable artifacts.
+      - name: Create a fixed, code-free test APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          export PATH="$sdk/cmdline-tools/latest/bin:$(echo "$sdk"/cmdline-tools/*/bin | tr ' ' ':'):$PATH"
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "build-tools;37.0.0" "platforms;android-37.1"
+          tools="$sdk/build-tools/37.0.0/apksigner"
+          platform="$sdk/platforms/android-37.1/android.jar"
+          test -x "$tools" && test -f "$platform" || exit 1
+          printf 'APKSIGNER=%s\n' "$tools" >> "$GITHUB_ENV"
+          dir="$(mktemp -d "$RUNNER_TEMP/signing-check.XXXXXXXX")"
+          printf 'PROBE_DIR=%s\n' "$dir" >> "$GITHUB_ENV"
+          cd "$dir"
+          cat > AndroidManifest.xml <<'XML'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="com.starchord.signingcheck" android:versionCode="1">
+            <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36"/>
+            <application android:hasCode="false" android:testOnly="true"/>
+          </manifest>
+          XML
+          "${tools%/*}/aapt2" link -I "$platform" --manifest AndroidManifest.xml -o probe.apk
+
+      - name: Sign the probe with the configured Android key
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$KEYSTORE_BASE64" || -z "$KEYSTORE_PASSWORD" || -z "$KEY_ALIAS" || -z "$KEY_PASSWORD" ]]; then
+            echo "::error::All four Android signing secrets are required."
+            exit 1
+          fi
+          cd "$PROBE_DIR"
+          umask 077
+          key="$(mktemp ./probe-key.XXXXXXXX)"
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$key"
+          unset KEYSTORE_BASE64
+          if ! "$APKSIGNER" sign --ks "$key" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD \
+            --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false \
+            --out signed-probe.apk probe.apk >/dev/null 2>&1; then
+            echo "::error::Could not sign the probe. Check the keystore, alias and passwords in android-signing."
+            exit 1
+          fi
+
+      - name: Verify signatures and compare with the original StarChord certificate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROBE_DIR"
+          trap 'rm -f -- AndroidManifest.xml probe.apk signed-probe.apk' EXIT
+          # Verified against the published v4.9.3 APK. Never derive the expected value from the key under test.
+          EXPECTED_CERT="9b6ea432cd6f14fc0ff7c47644990fed80f931f532b037c00939bb2a0f7957ad"
+          result="$("$APKSIGNER" verify --verbose --print-certs signed-probe.apk)"
+          grep -Fxq 'Number of signers: 1' <<< "$result"
+          grep -Eq '^Verified using v2 .*: true$' <<< "$result"
+          grep -Eq '^Verified using v3 .*: true$' <<< "$result"
+          actual="$(awk '/certificate SHA-256 digest:/ {print tolower($NF)}' <<< "$result" | sort -u)"
+          if [[ "$actual" != "$EXPECTED_CERT" ]]; then
+            echo "::error::Certificate does not match the original release."
+            exit 1
+          fi
+          printf 'SIGNING_CERT_MATCH_OK %s\n' "$actual"
+          printf '### Android signing verified\n\nOne signer. APK v2 and v3 verified. Matches the original v4.9.3 certificate.\n\nSHA-256: %s\n' "$actual" >> "$GITHUB_STEP_SUMMARY"

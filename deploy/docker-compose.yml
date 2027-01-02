@@ -1,0 +1,54 @@
+# 首次运行 docker compose up -d navidrome，在本机建好管理员后再启动 frpc。
+services:
+  navidrome:
+    image: ghcr.io/navidrome/navidrome:0.66.0@sha256:3df0fca81d2b81d3ccff31ab654dff091f87925aaf88ff1724fc4a6baed2e04f
+    container_name: xingxian-navidrome
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "--noproxy", "*", "--max-time", "3", "-fsS", "-o", "/dev/null", "http://127.0.0.1:4533/app/"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 60s
+    logging: &bounded-logs
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    ports:
+      - "127.0.0.1:4533:4533"
+    environment:
+      ND_SCANNER_SCHEDULE: "@every 10m"
+      ND_LOGLEVEL: info
+      ND_ENABLESHARING: "false"
+      ND_ENABLETRANSCODINGCONFIG: "true"
+    volumes:
+      - "./navidrome-data:/data"
+      - "${MUSIC_DIR:-./music}:/music:ro"
+
+  frpc:
+    image: ghcr.io/fatedier/frpc:v0.72.1@sha256:3029c5c8e8bed962eecedcda1d31b42b2be09c056ca33178c2b0c91155d2b3b6
+    container_name: xingxian-frpc
+    restart: unless-stopped
+    network_mode: service:navidrome
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        until page=$$(wget -T 3 -qO- http://127.0.0.1:4533/app/) &&
+              printf '%s' "$$page" | grep -Fq '\"firstTime\":false,'; do
+          sleep 5
+        done
+        exec /usr/bin/frpc -c /etc/frp/frpc.toml
+    volumes:
+      - "./frpc.toml:/etc/frp/frpc.toml:ro"
+    depends_on:
+      navidrome:
+        condition: service_healthy
+    healthcheck:
+      # 此镜像的入口脚本完成管理员检查后才 exec frpc。
+      test: ["CMD-SHELL", 'test "$$(cat /proc/1/comm)" = frpc && wget -q -T 3 -O /dev/null http://127.0.0.1:4533/app/']
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging: *bounded-logs

@@ -1,0 +1,23 @@
+allprojects {
+  afterEvaluate {
+    if (project.path == ':app') {
+      tasks.register("exportRuntimeInventory") {
+        def runtime = project.configurations.getByName('releaseRuntimeClasspath')
+        def outFile = project.layout.buildDirectory.file('reports/release-runtime.tsv').get().asFile
+        doLast {
+          outFile.parentFile.mkdirs()
+          outFile.withWriter('UTF-8') { w ->
+            def rows = new TreeSet<String>()
+            runtime.resolvedConfiguration.resolvedArtifacts.each { artifact ->
+              def id = artifact.moduleVersion.id
+              if (artifact.id.componentIdentifier instanceof org.gradle.api.artifacts.component.ModuleComponentIdentifier) {
+                rows.add([id.group,id.name,id.version,artifact.file.absolutePath].join('\t'))
+              }
+            }
+            rows.each { row -> w.writeLine(row) }
+          }
+        }
+      }
+    }
+  }
+}

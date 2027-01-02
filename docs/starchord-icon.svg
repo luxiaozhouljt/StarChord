@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="108" height="108">
+  <defs>
+    <radialGradient id="starFill" cx="54" cy="61" r="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF68B8"/>
+      <stop offset="61%" stop-color="#FE98D7"/>
+      <stop offset="100%" stop-color="#FFF1F9"/>
+    </radialGradient>
+    <radialGradient id="bgGlow" cx="54" cy="54" r="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3C294E"/>
+      <stop offset="100%" stop-color="#202022"/>
+    </radialGradient>
+  </defs>
+  <rect x="2" y="2" width="104" height="104" rx="26" fill="url(#bgGlow)" stroke="#DFB5FF" stroke-opacity="0.28" stroke-width="1.5"/>
+  <path d="M26,56 C26,15 82,15 82,56" fill="none" stroke="#292237" stroke-width="4" stroke-linecap="round"/>
+  <path d="M27,46 C33,19 73,18 81,46" fill="none" stroke="#FFE3F8" stroke-width="0.9" stroke-linecap="round"/>
+  <path d="M45,36 Q54,19 63,36 L66,41 Q67,43 71,43 L77,44 C90,45 91,54 82,61 L76,66 Q74,68 75,72 C79,86 71,89 61,83 L56,80 Q54,79 52,80 L47,83 C37,89 29,86 33,72 Q34,68 32,66 L26,61 C17,54 18,45 31,44 L37,43 Q41,43 42,41 Z" fill="url(#starFill)"/>
+  <ellipse cx="47" cy="56.5" rx="6.5" ry="8.5" fill="#FFFFFF"/>
+  <ellipse cx="61" cy="56.5" rx="6.5" ry="8.5" fill="#FFFFFF"/>
+  <ellipse cx="49" cy="57.6" rx="4.3" ry="5.6" fill="#18141C"/>
+  <ellipse cx="62.8" cy="57.6" rx="4.3" ry="5.6" fill="#18141C"/>
+  <path d="M28,48 Q31,47 32,51 L35,63 Q36,67 32,68 Q23,70 21,60 Q19,50 28,48Z M80,48 Q77,47 76,51 L73,63 Q72,67 76,68 Q85,70 87,60 Q89,50 80,48Z" fill="#272331"/>
+  <path d="M28,52 L31,64 M80,52 L77,64" fill="none" stroke="#AE8CD8" stroke-width="1.5" stroke-linecap="round"/>
+</svg>

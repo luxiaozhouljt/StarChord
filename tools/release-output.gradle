@@ -1,0 +1,10 @@
+def id = gradle.startParameter.projectProperties.get('starchord.checkId')
+if (!(id ==~ /[0-9]{8}T[0-9]{6}-[0-9]{6}Z/)) {
+    throw new GradleException('Use tools/release_check.py to create a fresh output directory')
+}
+
+gradle.beforeProject { project ->
+    if (project.path in [':app', ':core-music']) {
+        project.layout.buildDirectory.set(new File(project.rootDir, "build/release-check/${id}/${project.name}/build"))
+    }
+}

@@ -1,0 +1,408 @@
+name: Android CI & Signed Release APK
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      publish_update:
+        description: 'Upload signed APK (R2 or self-hosted portal) and publish client update (/admin/app/latest)'
+        required: false
+        type: boolean
+        default: false
+      force_update:
+        description: 'Mark published client update as forceUpdate'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  test-lint-and-build:
+    name: Test Android and Portal, Lint & Build Candidate
+    runs-on: ubuntu-latest
+    outputs:
+      portal_sha256: ${{ steps.binding.outputs.portal_sha256 }}
+      candidate_sha256: ${{ steps.verify.outputs.candidate_sha256 }}
+      version_name: ${{ steps.verify.outputs.RELEASE_VERSION_NAME }}
+      version_code: ${{ steps.verify.outputs.RELEASE_VERSION_CODE }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Require main or a release tag for manual publishing
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_update && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v')
+        run: |
+          echo "::error::Dispatch publishing from main or a matching release tag."
+          exit 1
+
+      - name: Test CI suite checks
+        run: python3 -B .github/scripts/check_tests.py ci --no-skips
+
+      - name: Select the minimum portal Python without replacing the runner Python
+        id: py310
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.10'
+          update-environment: false
+
+      - name: Test portal authorization with isolated Navidrome
+        shell: bash
+        env:
+          PYTHON310: ${{ steps.py310.outputs.python-path }}
+        run: |
+          "$PYTHON310" -m compileall -q deploy/feedback-server
+          FIXTURE="$(mktemp -d "$RUNNER_TEMP/starchord-nd.XXXXXXXX")"
+          (
+            cd "$FIXTURE"
+            curl --fail --location --proto '=https' --retry 3 --max-time 120 \
+              'https://github.com/navidrome/navidrome/releases/download/v0.66.0/navidrome_0.66.0_linux_amd64.tar.gz' \
+              -o navidrome.tar.gz
+            echo '97e01f314a3539e3a9d6d5872180a41a51aa1de027aa9ba336fb7bedd0a9d916  navidrome.tar.gz' | sha256sum --check
+            tar -xzf navidrome.tar.gz navidrome
+            test -x navidrome
+          )
+          ND_TEST_BINARY="$FIXTURE/navidrome" python3 -B .github/scripts/check_tests.py portal --no-skips
+          ND_TEST_BINARY="$FIXTURE/navidrome" "$PYTHON310" -B .github/scripts/check_tests.py portal --no-skips
+
+      - name: Test publishing and Linux installers with local fixtures
+        run: |
+          python3 -B .github/scripts/check_tests.py publish --no-skips
+          python3 -B .github/scripts/check_tests.py installer --no-skips
+
+      - name: Test local tooling and build the offline handbook
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/handbook"
+          PYTHON="$RUNNER_TEMP/handbook/bin/python"
+          "$PYTHON" -m pip install --require-hashes --only-binary=:all: -r tools/requirements-handbook.txt
+          "$PYTHON" -B .github/scripts/check_tests.py tools --no-skips
+          "$PYTHON" -B tools/build_ops.py build/handbook
+
+      - name: Upload verified handbook
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: StarChord-Handbook
+          path: build/handbook/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+
+      - name: Ensure gradlew is executable
+        run: chmod +x ./gradlew
+
+      - name: Install the pinned Android platform and package tools
+        shell: bash
+        run: |
+          export PATH="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools/latest/bin:$(echo "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/cmdline-tools/*/bin | tr ' ' ':'):$PATH"
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platforms;android-37.1" "build-tools;37.0.0"
+
+      - name: Run JVM unit tests including APK update checks
+        shell: bash
+        run: |
+          ./gradlew :core-music:test --rerun :app:testDebugUnitTest --rerun --console=plain --continue --stacktrace \
+            | tee "$RUNNER_TEMP/jvm-tasks.log"
+          python3 -B .github/scripts/check_tests.py jvm --gradle-log "$RUNNER_TEMP/jvm-tasks.log"
+
+      - name: Run Android Lint (:app)
+        run: ./gradlew :app:lintDebug :app:lintRelease :app:lintStore --stacktrace
+
+      - name: Build candidate without release secrets
+        env:
+          STARCHORD_PORTAL_BASE_URL: ${{ vars.STARCHORD_PORTAL_BASE_URL }}
+          STARCHORD_APK_ORIGINS: ${{ vars.STARCHORD_APK_ORIGINS }}
+          STARCHORD_PRIVACY_POLICY_URL: ${{ vars.STARCHORD_PRIVACY_POLICY_URL }}
+          STARCHORD_ACCOUNT_DELETION_URL: ${{ vars.STARCHORD_ACCOUNT_DELETION_URL }}
+        run: |
+          if [[ -z "$STARCHORD_PORTAL_BASE_URL" ]]; then unset STARCHORD_PORTAL_BASE_URL; fi
+          ./gradlew :app:assembleDebug :app:assembleRelease :app:assembleStore :app:bundleStore --stacktrace
+
+      - name: Verify explicit HTTPS publishing target against generated Release BuildConfig
+        id: binding
+        if: (startsWith(github.ref, 'refs/tags/v') && vars.STARCHORD_GITHUB_ONLY != 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish_update == true)
+        env:
+          STARCHORD_PORTAL_BASE_URL: ${{ vars.STARCHORD_PORTAL_BASE_URL }}
+          STARCHORD_APK_ORIGINS: ${{ vars.STARCHORD_APK_ORIGINS }}
+          PORTAL_BASE_URL: ${{ vars.PORTAL_BASE_URL }}
+        run: python3 deploy/publish_update.py check >> "$GITHUB_OUTPUT"
+
+      - name: Verify candidate identity and checksum
+        id: verify
+        shell: bash
+        env:
+          STARCHORD_PRIVACY_POLICY_URL: ${{ vars.STARCHORD_PRIVACY_POLICY_URL }}
+          STARCHORD_ACCOUNT_DELETION_URL: ${{ vars.STARCHORD_ACCOUNT_DELETION_URL }}
+        run: |
+          EXTRA=()
+          STORE_CHECKS=()
+          if [[ -n "$STARCHORD_PRIVACY_POLICY_URL" || -n "$STARCHORD_ACCOUNT_DELETION_URL" ]]; then
+            STORE_CHECKS=(--require-public-links)
+          else
+            echo "::notice::Store AAB is for testing only. Public privacy and account deletion links are not configured."
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then EXTRA=(--tag "$GITHUB_REF_NAME"); fi
+          GENERATED="app/build/generated/source/buildConfig"
+          CONFIG="com/starchord/app/BuildConfig.java"
+          python3 -B .github/scripts/check_apk.py debug app/build/outputs/apk/debug/app-debug.apk --build-config "$GENERATED/debug/$CONFIG"
+          python3 -B .github/scripts/check_apk.py store app/build/outputs/apk/store/app-store-unsigned.apk --build-config "$GENERATED/store/$CONFIG"
+          STORE_INFO="$(python3 -B .github/scripts/check_bundle.py app/build/outputs/bundle/store/app-store.aab "${STORE_CHECKS[@]}" --build-config "$GENERATED/store/$CONFIG")"
+          if jq -e '.publicLinksChecked == true' <<< "$STORE_INFO" >/dev/null; then
+            echo "store_artifact=StarChord-Store-Unsigned-AAB" >> "$GITHUB_OUTPUT"
+          else
+            echo "store_artifact=StarChord-Store-Test-Only-Unsigned-AAB" >> "$GITHUB_OUTPUT"
+            echo "Store AAB is for testing only. Configure and verify operator pages before submission." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          mkdir candidate
+          APK="candidate/StarChord-unsigned.apk"
+          cp app/build/outputs/apk/release/app-release-unsigned.apk "$APK"
+          INFO="$(python3 -B .github/scripts/check_apk.py unsigned "$APK" "${EXTRA[@]}" --build-config "$GENERATED/release/$CONFIG")"
+          {
+            echo "RELEASE_VERSION_NAME=$(jq -er '.version' <<< "$INFO")"
+            echo "RELEASE_VERSION_CODE=$(jq -er '.code' <<< "$INFO")"
+            echo "candidate_sha256=$(jq -er '.sha256' <<< "$INFO")"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload unsigned payload for isolated signing
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: StarChord-Unsigned-APK
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload side-by-side debug APK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: StarChord-Debug-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload unsigned store bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.verify.outputs.store_artifact }}
+          path: app/build/outputs/bundle/store/*.aab
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Unit Test & Lint Reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Test-And-Lint-Reports
+          path: |
+            core-music/build/reports/tests/test/
+            app/build/reports/tests/testDebugUnitTest/
+            app/build/reports/lint-results-debug.html
+            app/build/reports/lint-results-release.html
+            app/build/reports/lint-results-store.html
+            app/build/outputs/mapping/release/mapping.txt
+            app/build/outputs/mapping/store/mapping.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
+  sign-release:
+    name: Sign & verify release APK
+    needs: test-lint-and-build
+    if: >-
+      github.event_name != 'pull_request' &&
+      (startsWith(github.ref, 'refs/tags/v') ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish_update && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-latest
+    environment: android-signing
+    outputs:
+      apk_sha256: ${{ steps.verify.outputs.RELEASE_APK_SHA256 }}
+    env:
+      VERSION_NAME: ${{ needs.test-lint-and-build.outputs.version_name }}
+      VERSION_CODE: ${{ needs.test-lint-and-build.outputs.version_code }}
+    steps:
+      # No checkout, Gradle, shared cache or repository scripts on the signing runner.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: StarChord-Unsigned-APK
+          path: candidate
+
+      - name: Verify build handoff before accessing signing keys
+        shell: bash
+        env:
+          EXPECTED_SHA256: ${{ needs.test-lint-and-build.outputs.candidate_sha256 }}
+        run: |
+          [[ "$VERSION_NAME" =~ ^[0-9A-Za-z][0-9A-Za-z._+-]*$ && "$VERSION_CODE" =~ ^[1-9][0-9]*$ ]]
+          [[ "$GITHUB_REF" != refs/tags/v* || "$GITHUB_REF_NAME" == "v$VERSION_NAME" ]]
+          APK="candidate/StarChord-unsigned.apk"
+          [[ "$(sha256sum "$APK" | awk '{print $1}')" == "$EXPECTED_SHA256" ]]
+          mkdir dist
+          export PATH="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools/latest/bin:$(echo "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/cmdline-tools/*/bin | tr ' ' ':'):$PATH"
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "build-tools;37.0.0"
+          test -d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools/37.0.0"
+
+      - name: Sign with the existing release key only
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [[ -z "$KEYSTORE_BASE64" || -z "$KEYSTORE_PASSWORD" || -z "$KEY_ALIAS" || -z "$KEY_PASSWORD" ]]; then
+            echo "::error::Release builds require the existing Android signing key."
+            exit 1
+          fi
+          umask 077
+          KEYSTORE_PATH="$(mktemp "$RUNNER_TEMP/starchord-sign.XXXXXX")"
+          trap 'rm -f -- "$KEYSTORE_PATH"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_PATH"
+          unset KEYSTORE_BASE64
+          APKSIGNER="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools/37.0.0/apksigner"
+          "$APKSIGNER" sign --ks "$KEYSTORE_PATH" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD \
+            --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false \
+            --out "dist/StarChord-$VERSION_NAME-release.apk" \
+            "candidate/StarChord-unsigned.apk"
+
+      - name: Verify release signature, package and checksum
+        id: verify
+        shell: bash
+        run: |
+          OUT_APK="dist/StarChord-$VERSION_NAME-release.apk"
+          APKSIGNER="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools/37.0.0/apksigner"
+          APK_SIZE="$(stat -c %s "$OUT_APK")"
+          if (( APK_SIZE < 1 || APK_SIZE > 64 * 1024 * 1024 )); then
+            echo "::error::APK must be non-empty and at most 64 MiB."
+            exit 1
+          fi
+          "${APKSIGNER%/*}/aapt" dump badging "$OUT_APK" > "$RUNNER_TEMP/apk-badging.txt"
+          EXPECTED_PACKAGE="package: name='com.starchord.app' versionCode='$VERSION_CODE' versionName='$VERSION_NAME'"
+          if [[ "$(head -n 1 "$RUNNER_TEMP/apk-badging.txt")" != "$EXPECTED_PACKAGE"* ]]; then
+            echo "::error::APK package or version differs from the expected release."
+            exit 1
+          fi
+          "$APKSIGNER" verify --verbose --print-certs "$OUT_APK" | tee "$RUNNER_TEMP/apk-signature.txt"
+          grep -Fxq 'Number of signers: 1' "$RUNNER_TEMP/apk-signature.txt"
+          grep -Eq '^Verified using v2 .*: true$' "$RUNNER_TEMP/apk-signature.txt"
+          grep -Eq '^Verified using v3 .*: true$' "$RUNNER_TEMP/apk-signature.txt"
+          "${APKSIGNER%/*}/zipalign" -c -P 16 4 "$OUT_APK"
+          # Keep published APKs upgrade-compatible with the v4.1.0 release.
+          EXPECTED_CERT="9b6ea432cd6f14fc0ff7c47644990fed80f931f532b037c00939bb2a0f7957ad"
+          ACTUAL_CERT="$(awk '/certificate SHA-256 digest:/ {print tolower($NF)}' "$RUNNER_TEMP/apk-signature.txt" | sort -u)"
+          if [[ "$ACTUAL_CERT" != "$EXPECTED_CERT" ]]; then
+            echo "::error::APK signing certificate does not match the published release."
+            exit 1
+          fi
+          (cd dist && sha256sum "$(basename "$OUT_APK")" > "$(basename "$OUT_APK").sha256")
+          echo "RELEASE_APK_SHA256=$(awk '{print $1}' "$OUT_APK.sha256")" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Signed Release APK Artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: StarChord-Release-APK
+          path: |
+            dist/*.apk
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  github-release:
+    name: Publish GitHub Release
+    needs: [test-lint-and-build, sign-release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: releases
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: StarChord-Release-APK
+          path: dist
+
+      - name: Publish GitHub Release on v* Tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXPECTED_SHA256: ${{ needs.sign-release.outputs.apk_sha256 }}
+          VERSION_NAME: ${{ needs.test-lint-and-build.outputs.version_name }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          APK="dist/StarChord-$VERSION_NAME-release.apk"
+          [[ "$TAG" == "v$VERSION_NAME" && "$EXPECTED_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$(sha256sum "$APK" | awk '{print $1}')" == "$EXPECTED_SHA256" ]]
+          [[ "$(cat "$APK.sha256")" == "$EXPECTED_SHA256  $(basename "$APK")" ]]
+          gh api --paginate 'repos/{owner}/{repo}/releases?per_page=100' --jq '.[].tag_name' > "$RUNNER_TEMP/release-tags"
+          if ! grep -Fxq "$TAG" "$RUNNER_TEMP/release-tags"; then
+            test -s "releases/$TAG.md"
+            gh release create "$TAG" "$APK" "$APK.sha256" \
+              --verify-tag --title "StarChord $TAG" --notes-file "releases/$TAG.md"
+          fi
+          [[ "$(gh release view "$TAG" --json isDraft,isPrerelease --jq '(.isDraft == false) and (.isPrerelease == false)')" == true ]]
+          EXISTING="$(mktemp -d "$RUNNER_TEMP/existing.XXXXXXXX")"
+          gh release download "$TAG" --dir "$EXISTING" \
+            --pattern "$(basename "$APK")" --pattern "$(basename "$APK.sha256")"
+          cmp "$APK" "$EXISTING/$(basename "$APK")"
+          cmp "$APK.sha256" "$EXISTING/$(basename "$APK.sha256")"
+
+  publish-update:
+    name: Publish Client Update
+    needs: [test-lint-and-build, sign-release, github-release]
+    # Manual main releases have no tag job. Tagged releases must finish uploading to GitHub first.
+    if: >-
+      !cancelled() && needs.sign-release.result == 'success' &&
+      needs.test-lint-and-build.outputs.portal_sha256 != '' &&
+      (needs.github-release.result == 'success' ||
+       (needs.github-release.result == 'skipped' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.publish_update))
+    runs-on: ubuntu-latest
+    environment: portal-release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: StarChord-Release-APK
+          path: dist
+
+      - name: Upload Signed APK (R2 or Self-Hosted Portal) & Publish Client Update
+        env:
+          PORTAL_BASE_URL: ${{ vars.PORTAL_BASE_URL }}
+          STARCHORD_APK_ORIGINS: ${{ vars.STARCHORD_APK_ORIGINS }}
+          VERIFIED_PORTAL_SHA256: ${{ needs.test-lint-and-build.outputs.portal_sha256 }}
+          RELEASE_APK_SHA256: ${{ needs.sign-release.outputs.apk_sha256 }}
+          RELEASE_VERSION_NAME: ${{ needs.test-lint-and-build.outputs.version_name }}
+          RELEASE_VERSION_CODE: ${{ needs.test-lint-and-build.outputs.version_code }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_PUBLIC_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL }}
+          PORTAL_PUBLISH_TOKEN: ${{ secrets.PORTAL_PUBLISH_TOKEN }}
+          FORCE_UPDATE: ${{ inputs.force_update || false }}
+        run: python3 deploy/publish_update.py publish
