@@ -184,6 +184,19 @@ function Find-ExistingFfmpeg([string]$LocalFfmpegExe) {
     return ''
 }
 
+function Get-LocalAppHtml([int]$Port) {
+    $req = [System.Net.HttpWebRequest]::Create("http://127.0.0.1:$Port/app/")
+    $req.Proxy = $null
+    $req.Timeout = 3000
+    $req.ReadWriteTimeout = 3000
+    $req.AllowAutoRedirect = $false
+    $resp = $req.GetResponse()
+    try {
+        $reader = [System.IO.StreamReader]::new($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+    } finally { $resp.Dispose() }
+}
+
 try {
     Write-Title '星弦 (StarChord) Windows 音乐库一键安装向导'
     Write-Host '说明：本脚本会自动创建安装目录，安装 Navidrome 音乐库（自动复用电脑已有 FFmpeg）。'
@@ -451,16 +464,29 @@ if (-not $nd) {
     $nd = Start-LocalService 'navidrome' @('--configfile', 'navidrome.toml')
 }
 
+function Get-LocalPage([string]$TargetUrl) {
+    $req = [System.Net.HttpWebRequest]::Create($TargetUrl)
+    $req.Proxy = $null
+    $req.Timeout = 2000
+    $req.ReadWriteTimeout = 2000
+    $req.AllowAutoRedirect = $false
+    $resp = $req.GetResponse()
+    try {
+        $reader = [System.IO.StreamReader]::new($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+    } finally { $resp.Dispose() }
+}
+
 $url = "http://127.0.0.1:$port/app/"
 $ready = $false
 $initialized = $false
 for ($i = 0; $i -lt 30; $i++) {
     if ($nd.HasExited) { break }
     try {
-        $page = Invoke-WebRequest -Uri $url -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 2
-        if ($page.StatusCode -eq 200) {
+        $body = Get-LocalPage $url
+        if ($body) {
             $ready = $true
-            $initialized = $page.Content.Replace('\"', '"') -match '"firstTime"\s*:\s*false\b'
+            $initialized = $body.Replace('\"', '"') -match '"firstTime"\s*:\s*false\b'
             break
         }
     } catch { Start-Sleep -Milliseconds 500 }
@@ -513,19 +539,20 @@ start "" "http://127.0.0.1:$localPort/app/"
         Try-AddFirewallRule $localPort
     }
 
-    # 先停止旧进程再启动
+    # 先停止旧进程再启动（注意：不捕获子进程 stdout，避免后台进程继承句柄导致卡住）
+    Write-Host '  正在启动音乐库服务...' -ForegroundColor Yellow
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $startPath -Stop
     Start-Sleep -Milliseconds 500
-    $launchOutput = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $startPath) -join "`n"
-    if ($LASTEXITCODE -ne 0) { throw "启动服务失败：$launchOutput" }
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $startPath
+    if ($LASTEXITCODE -ne 0) { throw "启动服务失败，请查看 $logDir 中的日志。" }
 
-    # 检查是否需要首次建管理员
-    $pageCheck = Invoke-WebRequest -Uri "http://127.0.0.1:$localPort/app/" -UseBasicParsing -TimeoutSec 5
-    $needsAdmin = $pageCheck.Content.Replace('\"', '"') -match '"firstTime"\s*:\s*true\b'
+    # 检查是否需要首次建管理员（绕过系统 VPN 代理访问 127.0.0.1）
+    $pageHtml = Get-LocalAppHtml $localPort
+    $needsAdmin = $pageHtml.Replace('\"', '"') -match '"firstTime"\s*:\s*true\b'
 
     if ($needsAdmin) {
         Write-Title '最后一步：创建管理员账号'
-        Write-Host '正在为你打开浏览器：http://127.0.0.1:4533/app/' -ForegroundColor Green
+        Write-Host "正在为你打开浏览器：http://127.0.0.1:$localPort/app/" -ForegroundColor Green
         Write-Host '请在网页上：' -ForegroundColor White
         Write-Host '  1. 创建一个管理员账号并登录'
         Write-Host '  2. 建议在右上角「设置 -> 用户」里再新建一个普通账号给手机用'
@@ -533,8 +560,9 @@ start "" "http://127.0.0.1:$localPort/app/"
         Start-Process "http://127.0.0.1:$localPort/app/"
         if ($useRelay) {
             Read-Host '完成管理员创建后，请按回车键启动公网转发 (frpc)'
-            $launchOutput2 = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $startPath) -join "`n"
-            if ($LASTEXITCODE -ne 0 -or $launchOutput2 -match 'NEEDS_ADMIN_SETUP') {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $startPath
+            $pageHtml2 = Get-LocalAppHtml $localPort
+            if ($LASTEXITCODE -ne 0 -or $pageHtml2.Replace('\"', '"') -match '"firstTime"\s*:\s*true\b') {
                 Write-Host '  [提醒] 尚未检测到管理员创建完成。你可以建好管理员后，双击安装目录里的「启动音乐库.bat」即可启动转发。' -ForegroundColor Yellow
             } else {
                 Write-Host '  公网转发 (frpc) 已启动！' -ForegroundColor Green
